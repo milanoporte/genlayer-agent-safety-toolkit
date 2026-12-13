@@ -56,13 +56,25 @@ PERFECT_ANSWER = json.dumps(
 )
 
 # --- judge noise fixtures ---------------------------------------------------
-# Same checklist verdicts, slightly different score: still one audit.
+# Same checklist verdicts and the same settled band (80): still one audit,
+# even though the raw numbers differ by five points.
 SAME_MASK_NEAR_SCORE = json.dumps(
     {
         "met": [True, True, True],
-        "score": 78,
+        "score": 85,
         "red_flags": [],
-        "summary": "Same checklist, score two points lower.",
+        "summary": "Same checklist, raw score five points higher, same band.",
+    }
+)
+
+# Same checklist, but the raw score falls in the next band (70), so the settled
+# score and the consequences differ: that is a real disagreement.
+NEXT_BAND = json.dumps(
+    {
+        "met": [True, True, True],
+        "score": 79,
+        "red_flags": [],
+        "summary": "Same checklist, one band lower.",
     }
 )
 
@@ -80,7 +92,7 @@ FAR_SCORE = json.dumps(
         "met": [True, True, True],
         "score": 40,
         "red_flags": ["vague"],
-        "summary": "Far outside the score tolerance.",
+        "summary": "Far outside the leader's band.",
     }
 )
 
@@ -134,7 +146,7 @@ def main():
         print("\n[1] config defaults")
         config = contract.get_config()
         check("min_pass_score 60", config["min_pass_score"] == 60, config)
-        check("tolerance 15", config["score_tolerance"] == 15, config)
+        check("score band 10", config["score_band"] == 10, config)
 
         print("\n[2] unregistered agents cannot be audited or trusted")
         check("is_trusted unregistered false", contract.is_trusted(agent_hex, 0) is False)
@@ -213,7 +225,10 @@ def main():
             contract.submit_audit(TASK, CRITERIA, OUTPUT, "[]")
         vm.clear_mocks()
         vm.mock_llm("independent auditor", SAME_MASK_NEAR_SCORE)
-        check("same checklist, near score agrees", vm.run_validator() is True)
+        check("same checklist, same band agrees", vm.run_validator() is True)
+        vm.clear_mocks()
+        vm.mock_llm("independent auditor", NEXT_BAND)
+        check("one band lower disagrees", vm.run_validator() is False)
         vm.clear_mocks()
         vm.mock_llm("independent auditor", ONE_MET_DIFFERENT)
         check("one flipped checklist item disagrees", vm.run_validator() is False)
@@ -259,6 +274,40 @@ def main():
                     OUTPUT,
                     '["https://a.example", "https://b.example", "https://c.example", "https://d.example"]',
                 )
+
+        print("\n[11] the settled band drives every consequence")
+        # The rejected design compared raw scores inside a tolerance and then fed
+        # the raw number to the reputation, so one "successful" audit could end
+        # with reputation 56 or 60 and flip is_trusted(agent, 60). Now every raw
+        # score inside a band settles to the same number before anything is
+        # stored, and that number is what the EMA and the gate use.
+        agent2 = create_address("band-agent-80")
+        agent3 = create_address("band-agent-89")
+        settled = []
+        reputations = []
+        for who, raw in ((agent2, 80), (agent3, 89)):
+            answer = json.dumps(
+                {
+                    "met": [True, True, True],
+                    "score": raw,
+                    "red_flags": [],
+                    "summary": "All criteria met.",
+                }
+            )
+            with vm.prank(who):
+                contract.register("bullet-writer")
+            vm.mock_llm("independent auditor", answer)
+            with vm.prank(who):
+                record = contract.submit_audit(TASK, CRITERIA, OUTPUT, "[]")
+            settled.append(record["score"])
+            reputations.append(record["reputation_after"])
+        check("80 and 89 settle to the same score", settled == [80, 80], settled)
+        check("and to the same reputation", reputations == [59, 59], reputations)
+        check(
+            "is_trusted is a function of the settled reputation",
+            contract.is_trusted(addr_hex(agent3), 59) is True
+            and contract.is_trusted(addr_hex(agent3), 60) is False,
+        )
 
     print("\n" + ("ALL TESTS PASSED" if not failures else f"{len(failures)} FAILURES: {failures}"))
     return 0 if not failures else 1

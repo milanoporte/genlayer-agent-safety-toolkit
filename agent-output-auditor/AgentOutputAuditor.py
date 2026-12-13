@@ -1,4 +1,4 @@
-# v0.4.0
+# v0.5.0
 # { "Depends": "py-genlayer:kzybg95x1gn21dw72m7hyg0maaap04n4nx55j9yt6fkdqxtz6bz0" }
 """AgentOutputAuditor - verifiable scoring and reputation for AI agents.
 
@@ -25,10 +25,21 @@ Consensus rule
 The contract derives an ordered checklist from the caller's criteria text, and
 every validator re-parses the same input, so the list order is identical
 everywhere. The model only supplies one boolean per checklist item plus a score.
-Validators must produce the same derived verdict ("pass" iff score reaches
-min_pass_score), a score inside AUDIT_SCORE_TOLERANCE, and the identical boolean
-per item. Free-text labels are never compared, because two honest judges phrase
-the same finding differently and label comparison would fail every real audit.
+
+A raw model score is not a value two honest judges can reproduce, so it is never
+settled as-is. The score is quantized to a fixed 10-point band and the band's
+floor is the settled score (0, 10, ..., 100). Consensus requires the identical
+settled score, the identical derived verdict ("pass" iff the settled score
+reaches min_pass_score), and the identical boolean per checklist item. Because
+the reputation EMA and the pass/fail line are computed from the settled score -
+a value every validator that agrees has computed itself - validators cannot
+accept an audit and still disagree about the resulting reputation, so
+`is_trusted(agent, threshold)` cannot flip inside a successful consensus round.
+
+Free-text labels are never compared, because two honest judges phrase the same
+finding differently and label comparison would fail every real audit. The price
+of an exactly reproducible score is 10-point granularity, which is stated in the
+read API instead of hiding a per-node number behind an "agreement".
 """
 
 import json
@@ -44,7 +55,9 @@ ERROR_EXTERNAL = "[EXTERNAL]"
 ERROR_TRANSIENT = "[TRANSIENT]"
 ERROR_LLM = "[LLM_ERROR]"
 
-AUDIT_SCORE_TOLERANCE = 15
+# Scores are settled in fixed bands: the band floor is the value that reaches
+# state, the reputation EMA and the pass/fail line. See the module docstring.
+SCORE_BAND = 10
 MAX_CHECKLIST = 8
 MAX_TASK = 2000
 MAX_CRITERIA = 4000
@@ -123,6 +136,20 @@ def _coerce_score(value) -> int:
     if score > 100:
         score = 100
     return score
+
+
+def _settle_score(raw_score: int) -> int:
+    """Quantize a judge's raw score to the band floor that is stored and used.
+
+    Everything consequential (verdict, reputation EMA, is_trusted) is computed
+    from this value, so two validators that both accept an audit necessarily
+    compute the same consequences.
+    """
+    if raw_score <= 0:
+        return 0
+    if raw_score >= 100:
+        return 100
+    return (int(raw_score) // SCORE_BAND) * SCORE_BAND
 
 
 def _coerce_label(value) -> str:
@@ -323,7 +350,10 @@ def _normalize_audit(analysis, min_pass_score: int, labels) -> dict:
         else:
             missed.append(label)
 
-    score = _coerce_score(analysis.get("score", analysis.get("total", analysis.get("rating"))))
+    raw_score = _coerce_score(
+        analysis.get("score", analysis.get("total", analysis.get("rating")))
+    )
+    score = _settle_score(raw_score)
 
     raw_flags = analysis.get("red_flags")
     if raw_flags is None:
@@ -376,7 +406,13 @@ def _audits_agree(leader: dict, validator: dict) -> bool:
     per-item booleans can be compared position by position.
 
     The verdict must match as well, because it is the value a marketplace acts
-    on, and only the derived verdict (score against min_pass_score) counts.
+    on, and only the derived verdict (settled score against min_pass_score)
+    counts.
+
+    The settled score itself is compared exactly, not within a tolerance: it is
+    the number the reputation EMA and the pass line consume, so "close enough"
+    would let a consequential result differ between two nodes that both accepted
+    the audit. Settlement happens in `_settle_score`, before this comparison.
 
     The item count is compared next to the mask on purpose: a mask alone does
     not encode how many items the checklist had, so the size is checked too.
@@ -384,10 +420,7 @@ def _audits_agree(leader: dict, validator: dict) -> bool:
     if str(leader.get("verdict", "")) != str(validator.get("verdict", "")):
         return False
 
-    difference = int(leader.get("score", 0)) - int(validator.get("score", 0))
-    if difference < 0:
-        difference = -difference
-    if difference > AUDIT_SCORE_TOLERANCE:
+    if int(leader.get("score", -1)) != int(validator.get("score", -2)):
         return False
 
     return (
@@ -529,6 +562,7 @@ class AgentOutputAuditor(gl.contract.Contract):
             "name": self.names.get(agent, ""),
             "audit_index": total,
             "score": score,
+            "score_band": SCORE_BAND,
             "verdict": verdict,
             "min_pass_score": min_pass,
             "criteria": audit["criteria"],
@@ -587,6 +621,6 @@ class AgentOutputAuditor(gl.contract.Contract):
         return {
             "owner": self.owner.as_hex,
             "min_pass_score": int(self.min_pass_score),
-            "score_tolerance": AUDIT_SCORE_TOLERANCE,
+            "score_band": SCORE_BAND,
             "rubric": self.rubric,
         }

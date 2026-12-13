@@ -41,15 +41,20 @@ This contract makes the audit a public primitive:
    `red_flags`, and a one-line `summary`.
 3. **Normalization** (`_normalize_audit`) — criteria rows, score coercion
    (`"82/100"` → `82`, clamped to 0–100), flags deduped and capped, labels
-   truncated. The **verdict is derived, never copied**: `pass` iff
-   `score >= min_pass_score`, so the pass line stays deterministic.
+   truncated. The raw score is then **settled** (`_settle_score`) to the floor
+   of its 10-point band: 0, 10, …, 100. The **verdict is derived, never
+   copied**: `pass` iff `settled_score >= min_pass_score`, so the pass line stays
+   deterministic.
 4. **Validator agreement** (`validator_fn`) — validators re-fetch the evidence
-   and re-audit independently. Consensus requires the same derived verdict, a
-   score within `AUDIT_SCORE_TOLERANCE` (15 points), and ≥50% overlap of the
-   met-criteria lists.
+   and re-audit independently. Consensus requires the identical settled score,
+   the identical derived verdict, the identical per-item boolean mask and the
+   same item count. A raw score is never compared within a tolerance, because
+   the settled score is what the reputation EMA and the pass line consume: two
+   nodes that accepted the same audit must compute the same consequences.
 5. **State update** (`_record`) — append the audit to the log, bump
-   pass/fail counters, and update reputation with an EMA:
-   `new = (old * 7 + score * 3) // 10`, starting from 50.
+   pass/fail counters, and update reputation with an EMA over the settled score:
+   `new = (old * 7 + settled * 3) // 10`, starting from 50. The record stores
+   `score` (settled) and `score_band` (10).
 
 ## Read API
 
@@ -60,7 +65,7 @@ This contract makes the audit a public primitive:
 | `get_agent(agent)` | `dict` | name, reputation, audits, passes, failures, registered flag |
 | `get_last_audit(agent)` | `str` | Full JSON of the most recent audit |
 | `get_audit(agent, index)` | `str` | Specific historical audit from the log |
-| `get_config()` | `dict` | owner, `min_pass_score`, tolerance, rubric |
+| `get_config()` | `dict` | owner, `min_pass_score`, `score_band`, rubric |
 
 ## Write API
 
