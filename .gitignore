@@ -7,3 +7,5 @@ gltest.config.yaml
 artifacts/
 contracts/
 *.log
+# local backup copies
+*.bak-*

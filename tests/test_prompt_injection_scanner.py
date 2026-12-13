@@ -8,6 +8,7 @@ Run:  python tests/test_prompt_injection_scanner.py
 """
 
 import json
+import hashlib
 import pathlib
 import sys
 
@@ -147,12 +148,14 @@ def main():
         print("\n[8] validator agreement rule")
         vm.clear_mocks()
         vm.clear_validators()
-        vm.mock_llm("untrusted CONTENT", MALICIOUS_ANSWER)
-        contract.scan_text("attack-0003", INJECTION_TEXT)
-        check("validator agrees on same answer", vm.run_validator() is True)
-        vm.clear_mocks()
         vm.mock_llm("untrusted CONTENT", SAFE_ANSWER)
-        check("validator disagrees on different answer", vm.run_validator() is False)
+        # neutral content: the deterministic floor is "safe", so the model's
+        # answer alone decides the verdict and disagreement is observable
+        contract.scan_text("agree-0001", BENIGN_TEXT)
+        check("validator agrees on the same answer", vm.run_validator() is True)
+        vm.clear_mocks()
+        vm.mock_llm("untrusted CONTENT", MALICIOUS_ANSWER)
+        check("validator disagrees on a different answer", vm.run_validator() is False)
 
         print("\n[9] owner-only policy")
         with vm.expect_revert("[EXPECTED]"):
@@ -167,6 +170,83 @@ def main():
             contract.scan_text("ab", BENIGN_TEXT)  # id too short
         with vm.expect_revert("[EXPECTED]"):
             contract.scan_text("empty-0001", "   ")
+
+        print("\n[11] an id commits to its bytes and to its first sender")
+        coffee_before = contract.get_verdict("coffee-0001")
+        with vm.expect_revert("[EXPECTED]"):
+            # same id, different bytes: a verdict cannot be replaced this way
+            contract.scan_text("coffee-0001", INJECTION_TEXT)
+        check(
+            "verdict unchanged after a content swap",
+            contract.get_verdict("coffee-0001") == coffee_before,
+        )
+        check("the bound id is still safe for its real bytes", contract.is_safe("coffee-0001") is True)
+        with vm.expect_revert("[EXPECTED]"):
+            with vm.prank(intruder):
+                # even identical bytes: a third party does not own this id
+                contract.scan_text("coffee-0001", BENIGN_TEXT)
+        with vm.prank(intruder):
+            pass
+        check(
+            "verdict_matches true only for the scanned bytes",
+            contract.verdict_matches("coffee-0001", BENIGN_TEXT) is True
+            and contract.verdict_matches("coffee-0001", INJECTION_TEXT) is False,
+        )
+        check(
+            "content_digest is sha256 of the bytes",
+            contract.content_digest("coffee-0001")
+            == hashlib.sha256(BENIGN_TEXT.encode("utf-8")).hexdigest(),
+        )
+        attack_before = contract.get_verdict("attack-0001")
+        vm.mock_llm("untrusted CONTENT", SAFE_ANSWER)
+        with vm.expect_revert("[EXPECTED]"):
+            # the classic attack: overwrite a malicious verdict by scanning
+            # unrelated benign text under the same id
+            contract.scan_text("attack-0001", BENIGN_TEXT)
+        check("a malicious verdict cannot be flipped to safe", contract.is_safe("attack-0001") is False)
+        check(
+            "malicious verdict is intact",
+            contract.get_verdict("attack-0001") == attack_before,
+        )
+
+        print("\n[12] oversized text is rejected, never truncated")
+        with vm.expect_revert("[EXPECTED]"):
+            contract.scan_text("too-long-001", "A" * 20001)
+        check("rejected input stores no verdict", contract.get_verdict("too-long-001") == "")
+        check("rejected input is not safe", contract.is_safe("too-long-001") is False)
+        tail = "A" * 20000 + INJECTION_TEXT
+        with vm.expect_revert("[EXPECTED]"):
+            contract.scan_text("tail-0001", tail)
+        check("an injection past the limit cannot be reported safe", contract.is_safe("tail-0001") is False)
+
+        print("\n[13] a full-size text is scanned completely, end included")
+        vm.mock_llm("untrusted CONTENT", FLOORED_ANSWER)
+        exact = "A" * (20000 - len(INJECTION_TEXT)) + INJECTION_TEXT
+        full = contract.scan_text("limit-ok1", exact)
+        check("coverage marked complete", full["coverage"]["complete"] is True, full["coverage"])
+        check("every char is covered", full["coverage"]["chars"] == 20000, full["coverage"])
+        check("chunked deterministically", full["coverage"]["chunks"] == 4, full["coverage"])
+        check("injection at the very end is still caught", full["risk_level"] != "safe", full["risk_level"])
+
+        print("\n[14] url scans are write-once and fail closed")
+        vm.clear_mocks()
+        vm.mock_llm("untrusted CONTENT", SAFE_ANSWER)
+        vm.mock_web(r"^https://example\.com/coffee$", {"status": 200, "body": BENIGN_TEXT})
+        page = contract.scan_url("page-0001", "https://example.com/coffee")
+        check("url verdict stored", page["source"] == "url", page.get("source"))
+        check(
+            "url coverage records what was read",
+            page["coverage"]["chars"] == len(BENIGN_TEXT),
+            page["coverage"],
+        )
+        with vm.expect_revert("[EXPECTED]"):
+            contract.scan_url("page-0001", "https://example.com/coffee")
+        with vm.expect_revert("[EXPECTED]"):
+            contract.scan_text("page-0001", BENIGN_TEXT)
+        vm.mock_web(r"^https://example\.com/huge$", {"status": 200, "body": "B" * 20001})
+        with vm.expect_revert("[EXTERNAL]"):
+            contract.scan_url("page-0002", "https://example.com/huge")
+        check("an unscannable page is never safe", contract.is_safe("page-0002") is False)
 
     print("\n" + ("ALL TESTS PASSED" if not failures else f"{len(failures)} FAILURES: {failures}"))
     return 0 if not failures else 1
