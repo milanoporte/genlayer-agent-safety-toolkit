@@ -239,6 +239,40 @@ def main():
             page["coverage"]["chars"] == len(BENIGN_TEXT),
             page["coverage"],
         )
+        page_digest = hashlib.sha256(BENIGN_TEXT.encode("utf-8")).hexdigest()
+        check(
+            "url verdict stores the agreed page digest",
+            page["content_sha256"] == page_digest,
+            page.get("content_sha256"),
+        )
+        check(
+            "verdict_matches true only for the scanned page text",
+            contract.verdict_matches("page-0001", BENIGN_TEXT) is True
+            and contract.verdict_matches("page-0001", INJECTION_TEXT) is False,
+        )
+        check(
+            "content_digest exposes the url page digest",
+            contract.content_digest("page-0001") == page_digest,
+            contract.content_digest("page-0001"),
+        )
+        vm.clear_validators()
+        vm.mock_llm("untrusted CONTENT", SAFE_ANSWER)
+        vm.mock_web(r"^https://example\.com/digest$", {"status": 200, "body": BENIGN_TEXT})
+        contract.scan_url("page-0003", "https://example.com/digest")
+        check(
+            "validator agrees on the same rendered page digest",
+            vm.run_validator() is True,
+        )
+        # Same page verdict (both safe) but the bytes the validator rendered
+        # changed: the digest is part of consensus, so it must disagree.
+        vm.mock_web(
+            r"^https://example\.com/digest$",
+            {"status": 200, "body": BENIGN_TEXT + " Extra line."},
+        )
+        check(
+            "validator rejects a different rendered page digest",
+            vm.run_validator() is False,
+        )
         with vm.expect_revert("[EXPECTED]"):
             contract.scan_url("page-0001", "https://example.com/coffee")
         with vm.expect_revert("[EXPECTED]"):

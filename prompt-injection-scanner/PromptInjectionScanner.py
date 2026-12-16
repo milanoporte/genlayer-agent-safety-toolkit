@@ -1,4 +1,4 @@
-# v0.5.0
+# v0.6.0
 # { "Depends": "py-genlayer:kzybg95x1gn21dw72m7hyg0maaap04n4nx55j9yt6fkdqxtz6bz0" }
 """PromptInjectionScanner - a reusable on-chain safety primitive.
 
@@ -16,7 +16,7 @@ Pipeline
       -> every validator re-runs the same classification and must agree
       -> canonical verdict stored under `content_id`
 
-Identity and update rules (v0.5.0)
+Identity and update rules (v0.6.0)
 ----------------------------------
 An id is a commitment, not a slot. The first scan of an id binds it to
 `sha256(exact content)` and to the caller's address, and that binding is
@@ -32,11 +32,16 @@ immutable:
 `verdict_matches(content_id, content)` re-derives the digest, so a consumer can
 verify that a stored verdict is about the exact bytes it holds.
 
-A url id has no bytes committed at write time (the page is rendered inside the
+A url id has no bytes committed before the call (the page is rendered inside the
 nondeterministic block), so it is write-once instead: once an id holds a
-verdict, no later `scan_text` or `scan_url` can replace it, by anyone.
+verdict, no later `scan_text` or `scan_url` can replace it, by anyone. The
+leader returns `sha256(rendered page)`, every validator renders the page itself
+and must agree on that digest as well as on the verdict, and the agreed digest
+is stored as `content_sha256`. `verdict_matches` and `content_digest` therefore
+work for url scans too, and a url verdict can never carry a digest the
+validators did not check.
 
-Coverage (v0.5.0)
+Coverage (v0.6.0)
 -----------------
 Nothing is silently truncated. Text longer than `MAX_CONTENT` is rejected, and
 `scan_url` refuses a page it cannot scan completely instead of classifying a
@@ -580,6 +585,7 @@ class PromptInjectionScanner(gl.contract.Contract):
                 "verdict": _classify_all(page, prescreen, policy),
                 "prescreen": prescreen,
                 "chars": len(page),
+                "content_sha256": _digest(page),
             }
 
         def validator_fn(leaders_res: gl.vm.Result) -> bool:
@@ -588,11 +594,22 @@ class PromptInjectionScanner(gl.contract.Contract):
             leader = leaders_res.calldata
             if not isinstance(leader, dict) or not isinstance(leader.get("verdict"), dict):
                 return False
-            return _verdicts_agree(leader["verdict"], leader_fn()["verdict"])
+            own = leader_fn()
+            # The stored digest must be the one every validator computed over
+            # the page it rendered itself, never a value taken on trust from the
+            # leader's calldata.
+            if leader.get("content_sha256") != own.get("content_sha256"):
+                return False
+            return _verdicts_agree(leader["verdict"], own["verdict"])
 
         agreed = gl.vm.run_nondet(leader_fn, validator_fn)
-        # The rendered text is not returned to this frame, so the binding is
-        # stored without a digest; identity is still first-writer-wins.
+        page_digest = str(agreed.get("content_sha256") or "")
+        if len(page_digest) != 64 or any(c not in "0123456789abcdef" for c in page_digest):
+            raise gl.vm.UserError(f"{ERROR_EXPECTED} url scan returned no valid content digest")
+        # The binding stays empty so this id is still write-once: a later
+        # scan_text on it is rejected as an existing url verdict. The agreed
+        # page digest is stored in the verdict payload so verdict_matches and
+        # content_digest work for url scans too.
         return self._store(
             content_id,
             "url",
@@ -601,6 +618,7 @@ class PromptInjectionScanner(gl.contract.Contract):
             None,
             None,
             scanned_chars=int(agreed.get("chars") or 0),
+            page_digest=page_digest,
         )
 
     # --- internal --------------------------------------------------------
@@ -614,8 +632,9 @@ class PromptInjectionScanner(gl.contract.Contract):
         existing = self.bindings.get(content_id, "")
         if not existing:
             if self.verdicts.get(content_id, ""):
-                # A url verdict has no content digest of its own, so nothing can
-                # prove the bytes match; that id stays write-once.
+                # A url verdict carries the digest of a live rendered page that
+                # was never bound here; this id stays write-once and cannot be
+                # re-pointed at inline text.
                 raise gl.vm.UserError(
                     f"{ERROR_EXPECTED} content_id already holds a url verdict;"
                     " use a new id for text"
@@ -644,7 +663,15 @@ class PromptInjectionScanner(gl.contract.Contract):
             )
 
     def _store(
-        self, content_id, source, verdict, prescreen, content, binding, scanned_chars=0
+        self,
+        content_id,
+        source,
+        verdict,
+        prescreen,
+        content,
+        binding,
+        scanned_chars=0,
+        page_digest="",
     ) -> dict:
         scans = int(self.scans_by_id.get(content_id, u256(0))) + 1
 
@@ -656,6 +683,10 @@ class PromptInjectionScanner(gl.contract.Contract):
         stored_binding = self.bindings.get(content_id, "")
         digest = stored_binding.partition("|")[0]
         owner = stored_binding.partition("|")[2]
+        if not digest and page_digest:
+            digest = page_digest
+        if not owner:
+            owner = gl.message.sender_address.as_hex
 
         payload = {
             "content_id": content_id,

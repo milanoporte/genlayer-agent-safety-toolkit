@@ -5,10 +5,11 @@ GenLayer Intelligent Contract. Other contracts and agents ask it one question:
 *"is this content safe to feed to a model?"* — and get back a
 validator-verified verdict they can gate on.
 
-- Runner pin: `v0.5.0` / `py-genlayer:kzybg95x1gn21dw72m7hyg0maaap04n4nx55j9yt6fkdqxtz6bz0`
+- Runner pin: `v0.6.0` / `py-genlayer:kzybg95x1gn21dw72m7hyg0maaap04n4nx55j9yt6fkdqxtz6bz0`
 - Network: GenLayer Studio (verified) and Testnet Bradbury Phase 3
 - File: `PromptInjectionScanner.py`
-- Deployed (Studio, v0.5.0): `0xc1c09fAf9646500eb3A078Bd445D5c564460D9b8`
+- Deployed (Studio, v0.6.0): `0x337dD133718c21134B29e7d6170cbE985530c3E9`
+- Deployed (Studio, v0.5.0, superseded): `0xc1c09fAf9646500eb3A078Bd445D5c564460D9b8`
 
 ## Why it needs GenLayer
 
@@ -43,8 +44,15 @@ consensus to be meaningful.
 4. **Validator agreement** (`validator_fn`) — every validator **re-classifies
    independently**. Consensus requires the same `risk_level` **and** at least
    50% category-set overlap (`2 * |A ∩ B| >= |A ∪ B|`). Validators never accept
-   the leader's label on shape alone.
+   the leader's label on shape alone. For `scan_url`, the leader also returns
+   `content_sha256 = sha256(rendered page text)`; each validator renders the
+   page itself and must produce the **same digest** before its verdict is
+   accepted, so the stored digest is validator-verified rather than
+   leader-supplied.
 5. **Storage** — a small JSON record under `content_id`, plus global counters.
+   For `scan_url` the agreed rendered-page digest is stored as
+   `content_sha256`, so `verdict_matches` and `content_digest` work for url
+   verdicts as well as text verdicts.
 
 ## Identity and update rules
 
@@ -59,9 +67,12 @@ An id is a commitment, not a slot.
 - Any sender other than the one that bound the id is rejected outright.
 - A `scan_url` id has no bytes committed at write time, so it is **write-once**:
   once an id holds any verdict, no later `scan_text` or `scan_url` can replace
-  it, by anyone.
+  it, by anyone. Its stored verdict still carries the validator-verified
+  `content_sha256` of the rendered page, so consumers can check a url verdict
+  against the exact page text they hold.
 - `verdict_matches(content_id, content)` re-derives the digest, so a consumer can
-  check that a stored verdict is about the exact bytes it holds.
+  check that a stored verdict is about the exact bytes it holds — for
+  `scan_text` (bound bytes) and for `scan_url` (the agreed rendered text).
 
 ## Coverage rule
 
@@ -87,8 +98,8 @@ Nothing is silently truncated.
 | `is_safe(content_id)` | `bool` | **Fail-closed**: `False` for unknown ids and for incomplete coverage |
 | `risk_of(content_id)` | `str` | `safe` / `suspicious` / `malicious` / `unknown` |
 | `get_verdict(content_id)` | `str` | Full JSON verdict, `""` when unknown |
-| `verdict_matches(content_id, content)` | `bool` | `True` only for the exact bytes that id is bound to |
-| `content_digest(content_id)` | `str` | The `sha256` the id is bound to |
+| `verdict_matches(content_id, content)` | `bool` | `True` only for the exact bytes that id is bound to (or the agreed rendered text of a `scan_url` verdict) |
+| `content_digest(content_id)` | `str` | The `sha256` the id is bound to; for a url id, the validator-agreed digest of the rendered page |
 | `get_stats()` | `dict` | Totals, per-risk counts, owner, whether a policy is set |
 | `get_owner()` | `str` | Owner address |
 
@@ -162,7 +173,10 @@ rescanning, validator agreement and disagreement, owner-only policy, input
 guards, **id-to-content binding (a malicious verdict cannot be flipped, a third
 party cannot rescan an owned id)**, **oversized input rejected instead of
 truncated**, **complete coverage of a full-size text with the injection at the
-very end**, and **write-once url ids that fail closed above the size limit**.
+very end**, **write-once url ids that fail closed above the size limit**, and
+**url verdicts that store the agreed rendered-page digest so `verdict_matches`
+and `content_digest` work, with validators rejecting a different rendered
+digest**.
 
 ## Dry-run before deploy
 
